@@ -33,33 +33,31 @@
             '';
           };
 
-          # --- Constants ---
-          mysqlPort = "33060";
-          redisPort = "63790";
-
           # --- Services ---
           frankenphp = lib.services.frankenphp {
             inherit pkgs php;
             name = "juiced";
-            listen = { socket = "$DATA_DIR/frankenphp-juiced.sock"; };
+            domain = [ "jui-637.juiced.test" "galactic.jui-637.juiced.test" ];
           };
 
           mysql = lib.services.mysql {
             inherit pkgs;
-            port = mysqlPort;
-            seedDatabase = "juiced_base";
+            port = "auto";
+            databases = [
+              { name = "juiced_base"; initFile = "$DATA_DIR/db-snapshot.sql"; }
+            ];
           };
 
           redis = lib.services.redis {
             inherit pkgs;
-            port = redisPort;
+            port = "auto";
           };
 
           # --- Service managers ---
           shared = lib.mkServiceManager {
             inherit pkgs;
             name = "shared";
-            processes = mysql.processes // redis.processes;
+            processes = mysql.processes ++ redis.processes;
           };
 
           worktree = lib.mkServiceManager {
@@ -78,7 +76,7 @@
               php
               php.packages.composer
               pkgsNode.nodejs_20
-              pkgs.process-compose
+              pkgs.devtree
             ] ++ frankenphp.packages
               ++ mysql.packages
               ++ redis.packages
@@ -88,16 +86,8 @@
 
             shellHook = lib.mkShellHook {
               projectMarker = ".local/flake.nix";
-              exports = {
-                MYSQL_PORT = mysqlPort;
-                MYSQL_SOCKET = "$DATA_DIR/mysql/mysql.sock";
-                MYSQL_DATADIR = "$DATA_DIR/mysql";
-                REDIS_PORT = redisPort;
-                REDIS_DATADIR = "$DATA_DIR/redis";
-              };
-              perWorktree = {
+              exports = mysql.env // redis.env // frankenphp.env // {
                 VITE_PORT = { min = 10000; max = 60000; };
-                FRANKENPHP_SOCKET = "$DATA_DIR/frankenphp-$(basename \"$PWD\").sock";
               };
               banner = {
                 title = "Juiced dev environment";

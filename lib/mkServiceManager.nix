@@ -1,15 +1,16 @@
-# mkServiceManager - Generate start/stop scripts for a process-compose service group
+# mkServiceManager - Generate start/stop/logs scripts for a devtree service group
 #
 # Arguments:
-#   pkgs       - nixpkgs package set
-#   name       - group name, produces start-<name> / stop-<name> commands
-#   processes  - attrset of process-compose process definitions (merge from services)
-#   pcVersion  - process-compose config version (default: "0.5")
-#   strict     - is_strict flag (default: true)
+#   pkgs        - nixpkgs package set
+#   name        - group name, used for config file and project naming
+#   start_alias - (optional) override start script name; defaults to start-<name>
+#   stop_alias  - (optional) override stop script name; defaults to stop-<name>
+#   logs_alias  - (optional) override logs script name; defaults to logs-<name>
+#   processes   - list of devtree process definitions (concatenate from services)
 #
 # Returns: {
-#   scripts              - list of derivations [startScript, stopScript]
-#   processComposeConfig - the generated YAML config (as a derivation)
+#   scripts      - list of derivations [startScript, stopScript, logsScript]
+#   devtreeConfig - the generated config file (as a derivation)
 # }
 #
 # Expects at runtime:
@@ -17,53 +18,67 @@
 
 { pkgs
 , name
+, start_alias ? "start-${name}"
+, stop_alias ? "stop-${name}"
+, logs_alias ? "logs-${name}"
 , processes
-, pcVersion ? "0.5"
-, strict ? true
 }:
 
 let
-  pc = "${pkgs.process-compose}/bin/process-compose";
+  # Collect all unique envFromShell var names across processes
+  allEnvFromShell = builtins.foldl'
+    (acc: p: acc ++ (p.envFromShell or []))
+    []
+    processes;
+  uniqueEnvFromShell = pkgs.lib.unique allEnvFromShell;
 
-  configFile = pkgs.writeText "${name}-process-compose.yaml" (builtins.toJSON {
-    version = pcVersion;
-    is_strict = strict;
-    inherit processes;
+  # Generate jq --arg flags: --arg var_MYSQL_PORT "$MYSQL_PORT" ...
+  jqArgs = builtins.concatStringsSep " "
+    (map (v: ''--arg "var_${v}" "''${${v}:-}"'') uniqueEnvFromShell);
+
+  # Generate jq expression to merge forwarded vars into .env
+  jqEnvMerge =
+    if uniqueEnvFromShell == [] then ""
+    else " + {"
+      + builtins.concatStringsSep ", "
+          (map (v: ''"${v}": $var_${v}'') uniqueEnvFromShell)
+      + "}";
+
+  configTemplate = pkgs.writeText "${name}-devtree.json" (builtins.toJSON {
+    project = { name = name; };
+    process = processes;
   });
 
-  socket = "$DATA_DIR/pc-${name}.sock";
+  # At runtime, inject DATA_DIR (and any envFromShell vars) into each process
+  # env and expand $DATA_DIR in socket paths so devtree (a daemon with its own
+  # environment) gives each project the correct values.
+  runtimeConfig = "$DATA_DIR/.devtree-${name}.json";
 
-  startScript = pkgs.writeShellScriptBin "start-${name}" ''
-    if [ "''${1:-}" = "--foreground" ]; then
-      shift
-      exec ${pc} up \
-        -f ${configFile} \
-        --unix-socket "${socket}" \
-        --log-file "$DATA_DIR/${name}.log" \
-        "$@"
-    else
-      echo "Starting ${name} services in background..."
-      ${pc} up \
-        -f ${configFile} \
-        --unix-socket "${socket}" \
-        --log-file "$DATA_DIR/${name}.log" \
-        --detached \
-        "$@"
-      echo "${name} services started. Log: $DATA_DIR/${name}.log"
-    fi
+  mkRuntimeConfig = ''
+    ${pkgs.jq}/bin/jq --arg datadir "$DATA_DIR" ${jqArgs} '
+      .process |= map(
+        .env = (.env // {}) + {DATA_DIR: $datadir}${jqEnvMerge}
+        | if .socket then .socket |= gsub("\\$DATA_DIR"; $datadir) else . end
+        | del(.envFromShell)
+      )
+    ' ${configTemplate} > "${runtimeConfig}"
   '';
 
-  stopScript = pkgs.writeShellScriptBin "stop-${name}" ''
-    if [ ! -S "${socket}" ]; then
-      echo "${name} services are not running."
-      exit 0
-    fi
-    echo "Stopping ${name} services..."
-    ${pc} down --unix-socket "${socket}"
-    echo "${name} services stopped."
+  startScript = pkgs.writeShellScriptBin start_alias ''
+    ${mkRuntimeConfig}
+    exec devtree process up -f "${runtimeConfig}"
+  '';
+
+  stopScript = pkgs.writeShellScriptBin stop_alias ''
+    devtree process down -f "${runtimeConfig}"
+  '';
+
+  logsScript = pkgs.writeShellScriptBin logs_alias ''
+    exec devtree process logs -f "${runtimeConfig}" "$@"
   '';
 
 in {
-  scripts = [ startScript stopScript ];
-  processComposeConfig = configFile;
+  scripts = [ startScript stopScript logsScript ];
+  inherit startScript stopScript logsScript;
+  devtreeConfig = configTemplate;
 }
